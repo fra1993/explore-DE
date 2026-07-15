@@ -1,0 +1,12 @@
+{
+  "_comment": "Large model. hidden 1024, 16 heads (head_dim 64), 4 KV heads, 16+16 layers.",
+  "hidden_size": 1024,
+  "intermediate_size": 4096,
+  "num_attention_heads": 16,
+  "num_key_value_heads": 4,
+  "head_dim": 64,
+  "encoder_layers": 16,
+  "decoder_layers": 16,
+  "max_source_positions": 4096,
+  "max_target_positions": 8192
+}

@@ -1,0 +1,28 @@
+# Core (versions verified end-to-end on a V100; adjust torch build for your driver)
+# Fresh venv on the V100 box (driver 535 / CUDA 12.2):
+#   python -m venv .venv-v100
+#   .venv-v100/bin/pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cu121
+#   .venv-v100/bin/pip install "transformers==4.51.0" "accelerate>=0.33" "numpy==1.26.4" "scipy>=1.10"
+#   .venv-v100/bin/pip install soundfile librosa "nemo_toolkit[tts]==2.3.0"
+# IMPORTANT version-constraint chain (do not "upgrade" past these):
+#   - nano-codec checkpoints require NeMo>=2.3.0 (older NeMo lacks HiFiGANEncoder pad_mode)
+#   - NeMo 2.3.0 requires transformers>=4.51.0
+#   - transformers>4.51.0 blocks torch.load unless torch>=2.6 (CVE-2025-32434),
+#     but torch>=2.6 needs a newer CUDA than the V100 driver 535 supports.
+#   => pin transformers==4.51.0 exactly to keep torch 2.5.1 working.
+torch==2.5.1            # cu121 wheel works with the V100 box (driver CUDA 12.2)
+transformers==4.51.0   # exact pin: newest that avoids the torch>=2.6 torch.load gate
+tokenizers==0.21.4     # matches transformers 4.51.0
+accelerate>=0.33
+numpy==1.26.4          # NeMo/torch stack expects numpy<2
+scipy>=1.10            # low-pass filter bank in src/dsp.py (degradation)
+
+# Data / manifests
+# (jsonl handled by stdlib; nothing extra required)
+
+# --- Feature extraction (required for online-degrade training + extract_features.py) ---
+# WavLM continuous features + NanoCodec RVQ tokens.
+soundfile>=0.12
+librosa>=0.10
+nemo_toolkit[tts]==2.3.0   # NVIDIA NeMo, provides AudioCodecModel (NanoCodec)
+# NanoCodec repo id: nvidia/nemo-nano-codec-22khz-0.6kbps-12.5fps

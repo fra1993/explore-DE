@@ -1,0 +1,12 @@
+{
+  "_comment": "~2x wider/deeper than small. hidden 768, 12 heads (head_dim 64), 4 KV heads, 12+12 layers.",
+  "hidden_size": 768,
+  "intermediate_size": 3072,
+  "num_attention_heads": 12,
+  "num_key_value_heads": 4,
+  "head_dim": 64,
+  "encoder_layers": 12,
+  "decoder_layers": 12,
+  "max_source_positions": 4096,
+  "max_target_positions": 8192
+}

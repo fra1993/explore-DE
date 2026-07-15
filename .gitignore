@@ -1,0 +1,6 @@
+runs/
+old/
+.venv/
+.venv-v100/
+*.wav
+

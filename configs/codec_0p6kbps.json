@@ -1,0 +1,7 @@
+{
+  "_comment": "Default NanoCodec: 0.6 kbps, 12.5 fps, 4 codebooks x 4096. For an 8s clip -> 4*100 = ~400 flat tokens, so --max_target_len 512 is enough.",
+  "nano_codec_model": "nvidia/nemo-nano-codec-22khz-0.6kbps-12.5fps",
+  "num_codebooks": 4,
+  "codebook_size": 4096,
+  "codec_sr": 22050
+}

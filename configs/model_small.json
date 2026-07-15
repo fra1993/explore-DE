@@ -1,0 +1,12 @@
+{
+  "_comment": "Default ~75M-param model (matches the original hardcoded dims).",
+  "hidden_size": 512,
+  "intermediate_size": 2048,
+  "num_attention_heads": 8,
+  "num_key_value_heads": 2,
+  "head_dim": 64,
+  "encoder_layers": 8,
+  "decoder_layers": 8,
+  "max_source_positions": 4096,
+  "max_target_positions": 8192
+}

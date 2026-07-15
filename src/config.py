@@ -1,0 +1,192 @@
+"""Configuration objects for the WavLM -> NanoCodec seq2seq model.
+
+* The **encoder** consumes *continuous* WavLM features extracted from noisy
+  speech (a float tensor ``[T, feature_dim]``); a linear projection maps them to
+  the model hidden size.
+* The **decoder** autoregressively predicts NanoCodec (NVIDIA) codec tokens.
+
+NanoCodec is a residual codec: each acoustic frame is described by
+``num_codebooks`` integers (one per codebook), each in ``[0, codebook_size)``.
+We serialise those into a single flat stream so a standard causal decoder can
+model them (see ``vocab.py`` for the exact flatten/unflatten scheme).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from transformers import PretrainedConfig
+
+
+# --------------------------------------------------------------------------- #
+#  Source (WavLM) feature space
+# --------------------------------------------------------------------------- #
+@dataclass
+class SourceSpec:
+    """Description of the continuous WavLM feature stream (encoder input).
+
+    The encoder ingests raw WavLM hidden states (no k-means quantisation), so
+    the only thing it needs to know is their dimensionality.
+    """
+
+    feature_dim: int = 1024  # WavLM-large hidden size
+
+
+# --------------------------------------------------------------------------- #
+#  Target (NanoCodec) token space
+# --------------------------------------------------------------------------- #
+@dataclass
+class TargetSpec:
+    """Description of the flattened NanoCodec vocabulary (decoder output).
+
+    A frame with codebooks ``(c0, c1, ..., c_{Q-1})`` becomes the sub-sequence
+    ``(c0 + 0*S, c1 + 1*S, ..., c_{Q-1} + (Q-1)*S)`` where ``S = codebook_size``
+    and ``Q = num_codebooks``.  This keeps every codebook in a disjoint id range
+    so the model can tell *which* codebook a token belongs to.
+    """
+
+    num_codebooks: int = 4      # NanoCodec RVQ depth (0.6kbps/12.5fps -> 4)
+    codebook_size: int = 4096   # entries per codebook (12 bits)
+
+    @property
+    def num_codes(self) -> int:
+        return self.num_codebooks * self.codebook_size
+
+    # Special ids appended after all codebook ranges.
+    @property
+    def pad_id(self) -> int:
+        return self.num_codes + 0
+
+    @property
+    def bos_id(self) -> int:
+        return self.num_codes + 1
+
+    @property
+    def eos_id(self) -> int:
+        return self.num_codes + 2
+
+    @property
+    def vocab_size(self) -> int:
+        # all codebook ranges + [PAD, BOS, EOS]
+        return self.num_codes + 3
+
+
+# --------------------------------------------------------------------------- #
+#  Model configuration (HF-compatible so save/load & Trainer work cleanly)
+# --------------------------------------------------------------------------- #
+class Seq2SeqAudioConfig(PretrainedConfig):
+    """Gemma2-style encoder-decoder configuration.
+
+    Mirrors the important Gemma2 hyper-parameters (RoPE, GQA, GeGLU, the
+    four-norm "sandwich" block, embedding scaling) but adds decoder
+    cross-attention so the decoder can actually read the encoder output.
+    """
+
+    model_type = "seq2seq_audio"
+    is_composition = False
+
+    def __init__(
+        self,
+        # ---- source features / target vocab ----
+        source_feature_dim: int = 1024,       # WavLM-large hidden size (encoder input)
+        target_vocab_size: int = 16387,
+        decoder_start_token_id: int = 16385,  # target BOS
+        pad_token_id: int = 16384,            # target PAD
+        eos_token_id: int = 16386,            # target EOS
+        # ---- codec layout (needed to un-flatten at inference) ----
+        num_codebooks: int = 4,
+        codebook_size: int = 4096,
+        # ---- shared transformer dims ----
+        hidden_size: int = 512,
+        intermediate_size: int = 2048,
+        num_attention_heads: int = 8,
+        num_key_value_heads: int = 2,
+        head_dim: int | None = None,
+        # ---- depth ----
+        encoder_layers: int = 8,
+        decoder_layers: int = 8,
+        # ---- regularisation / misc ----
+        max_source_positions: int = 4096,
+        max_target_positions: int = 8192,
+        rope_theta: float = 10000.0,
+        rms_norm_eps: float = 1e-6,
+        hidden_dropout: float = 0.0,
+        attention_dropout: float = 0.0,
+        attn_logit_softcapping: float | None = None,
+        final_logit_softcapping: float | None = None,
+        query_pre_attn_scalar: float | None = None,
+        tie_word_embeddings: bool = True,
+        initializer_range: float = 0.02,
+        **kwargs,
+    ):
+        self.source_feature_dim = source_feature_dim
+        self.target_vocab_size = target_vocab_size
+        self.num_codebooks = num_codebooks
+        self.codebook_size = codebook_size
+
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim if head_dim is not None else hidden_size // num_attention_heads
+
+        self.encoder_layers = encoder_layers
+        self.decoder_layers = decoder_layers
+
+        self.max_source_positions = max_source_positions
+        self.max_target_positions = max_target_positions
+        self.rope_theta = rope_theta
+        self.rms_norm_eps = rms_norm_eps
+        self.hidden_dropout = hidden_dropout
+        self.attention_dropout = attention_dropout
+        self.attn_logit_softcapping = attn_logit_softcapping
+        self.final_logit_softcapping = final_logit_softcapping
+        self.query_pre_attn_scalar = (
+            query_pre_attn_scalar if query_pre_attn_scalar is not None else self.head_dim
+        )
+        self.initializer_range = initializer_range
+
+        # HF generation plumbing keys (kept on the target/decoder vocabulary).
+        kwargs.pop("is_encoder_decoder", None)
+        super().__init__(
+            pad_token_id=pad_token_id,
+            eos_token_id=eos_token_id,
+            decoder_start_token_id=decoder_start_token_id,
+            tie_word_embeddings=tie_word_embeddings,
+            is_encoder_decoder=True,
+            **kwargs,
+        )
+
+    # Convenience builder from the two token-space specs.
+    @classmethod
+    def from_specs(
+        cls,
+        source: SourceSpec,
+        target: TargetSpec,
+        **kwargs,
+    ) -> "Seq2SeqAudioConfig":
+        return cls(
+            source_feature_dim=source.feature_dim,
+            target_vocab_size=target.vocab_size,
+            decoder_start_token_id=target.bos_id,
+            pad_token_id=target.pad_id,
+            eos_token_id=target.eos_id,
+            num_codebooks=target.num_codebooks,
+            codebook_size=target.codebook_size,
+            **kwargs,
+        )
+
+
+@dataclass
+class DataConfig:
+    """Where the pre-extracted token files live."""
+
+    train_manifest: str = "data/train.jsonl"
+    valid_manifest: str = "data/valid.jsonl"
+    # Keys inside each manifest line that point at the source/target arrays.
+    source_key: str = "wavlm_feats"
+    target_key: str = "codec_tokens"
+    # 8 s @ WavLM 50 Hz -> ~400 frames; leave headroom -> 512.
+    max_source_len: int = 512   # WavLM feature frames per example (post-truncation)
+    # 8 s @ NanoCodec 12.5 fps * 4 codebooks -> ~400 tokens (+BOS/EOS) -> 512.
+    max_target_len: int = 512   # flattened codec tokens per example
