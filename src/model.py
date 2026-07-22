@@ -28,20 +28,6 @@ from transformers.modeling_outputs import Seq2SeqLMOutput
 from config import Seq2SeqAudioConfig
 
 
-# transformers >=5 expects ``_tied_weights_keys`` as a {tied: source} dict;
-# older (<5) versions expect a list of the tied parameter names.
-try:
-    from transformers import __version__ as _tf_version
-
-    _TF_MAJOR = int(_tf_version.split(".")[0])
-except Exception:
-    _TF_MAJOR = 4
-
-_TIED_WEIGHTS_KEYS = (
-    {"lm_head.weight": "decoder_embed.weight"} if _TF_MAJOR >= 5 else ["lm_head.weight"]
-)
-
-
 
 # --------------------------------------------------------------------------- #
 #  Primitives
@@ -277,7 +263,6 @@ class Seq2SeqAudioModel(PreTrainedModel):
     config_class = Seq2SeqAudioConfig
     supports_gradient_checkpointing = True
     _no_split_modules = ["EncoderLayer", "DecoderLayer"]
-    _tied_weights_keys = _TIED_WEIGHTS_KEYS
 
     def __init__(self, config: Seq2SeqAudioConfig):
         super().__init__(config)
@@ -285,12 +270,30 @@ class Seq2SeqAudioModel(PreTrainedModel):
         self.gradient_checkpointing = False
         self.embed_scale = math.sqrt(config.hidden_size)
 
-        # Continuous WavLM features are projected into the model space; the
-        # decoder still uses a token embedding for its NanoCodec vocabulary.
+        self.num_codebooks = config.num_codebooks
+        self.codebook_size = config.codebook_size
+        # Per-codebook stream size: real codes + 1 shared special (BOS in / EOS out).
+        stream_size = config.codebook_size + 1
+
+        # ---- encoder input: WavLM features + noisy NanoCodec tokens ----
+        # The encoder consumes two aligned streams of the *noisy* input: the
+        # continuous WavLM features and the discrete NanoCodec tokens. Each is
+        # projected to the hidden size, concatenated channel-wise, then fused
+        # back to the hidden size. WavLM alone discards codec-level acoustic
+        # detail, so the codec stream gives the encoder a complementary view.
         self.encoder_in_norm = nn.LayerNorm(config.source_feature_dim)
-        self.encoder_proj = nn.Linear(config.source_feature_dim, config.hidden_size, bias=False)
-        self.decoder_embed = nn.Embedding(
-            config.target_vocab_size, config.hidden_size, padding_idx=config.pad_token_id
+        self.wavlm_proj = nn.Linear(config.source_feature_dim, config.hidden_size, bias=False)
+        self.enc_codec_embed = nn.ModuleList(
+            [nn.Embedding(config.codebook_size, config.hidden_size) for _ in range(self.num_codebooks)]
+        )
+        self.codec_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.encoder_proj = nn.Linear(2 * config.hidden_size, config.hidden_size, bias=False)
+
+        # The decoder embeds each of the Q codebooks of a frame separately and
+        # sums them (the codebooks are conditionally independent); an equal-index
+        # special (``codebook_size``) marks the BOS frame on input.
+        self.decoder_embed = nn.ModuleList(
+            [nn.Embedding(stream_size, config.hidden_size) for _ in range(self.num_codebooks)]
         )
 
         self.rotary = RotaryEmbedding(config.head_dim, base=config.rope_theta)
@@ -304,18 +307,18 @@ class Seq2SeqAudioModel(PreTrainedModel):
         self.encoder_norm = Gemma2RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.decoder_norm = Gemma2RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-        self.lm_head = nn.Linear(config.hidden_size, config.target_vocab_size, bias=False)
+        # Single output projection producing all Q codebooks' logits at once
+        # (Koel-TTS style): [B, L, Q * stream_size] -> [B, L, Q, stream_size].
+        self.lm_head = nn.Linear(config.hidden_size, self.num_codebooks * stream_size, bias=False)
 
         self.post_init()
-        if config.tie_word_embeddings:
-            self.lm_head.weight = self.decoder_embed.weight
 
-    # ---- embedding accessors (let HF manage weight tying / resize) ----
+    # ---- embedding accessors (first codebook stands in for HF utilities) ----
     def get_input_embeddings(self):
-        return self.decoder_embed
+        return self.decoder_embed[0]
 
     def set_input_embeddings(self, value):
-        self.decoder_embed = value
+        self.decoder_embed[0] = value
 
     def get_output_embeddings(self):
         return self.lm_head
@@ -325,6 +328,22 @@ class Seq2SeqAudioModel(PreTrainedModel):
 
     def get_encoder(self):
         return self.encode
+
+    def _embed_frames(self, codes: torch.Tensor) -> torch.Tensor:
+        """Sum the per-codebook embeddings of a frame. ``codes``: ``[..., Q]``
+        -> ``[..., hidden]`` (scaled by ``sqrt(hidden)``)."""
+        x = self.decoder_embed[0](codes[..., 0])
+        for q in range(1, self.num_codebooks):
+            x = x + self.decoder_embed[q](codes[..., q])
+        return x * self.embed_scale
+
+    def _embed_encoder_codec(self, codes: torch.Tensor) -> torch.Tensor:
+        """Sum the per-codebook encoder-side embeddings of the noisy codec
+        stream. ``codes``: ``[..., Q]`` -> ``[..., hidden]``."""
+        c = self.enc_codec_embed[0](codes[..., 0])
+        for q in range(1, self.num_codebooks):
+            c = c + self.enc_codec_embed[q](codes[..., q])
+        return c
 
     # ---- weight init (HF calls this via post_init) ----
     def _init_weights(self, module):
@@ -357,9 +376,13 @@ class Seq2SeqAudioModel(PreTrainedModel):
         return causal + pad
 
     # ---- encoder ----------------------------------------------------------
-    def encode(self, encoder_features, attention_mask):
+    def encode(self, encoder_features, attention_mask, encoder_codec):
         # encoder_features: [B, T, source_feature_dim] (continuous WavLM states)
-        x = self.encoder_proj(self.encoder_in_norm(encoder_features))
+        # encoder_codec:    [B, T, Q] (noisy NanoCodec tokens, already resampled
+        #                   to the WavLM frame rate so the two streams align).
+        a = self.wavlm_proj(self.encoder_in_norm(encoder_features))  # [B, T, H]
+        c = self.codec_proj(self._embed_encoder_codec(encoder_codec))  # [B, T, H]
+        x = self.encoder_proj(torch.cat([a, c], dim=-1))              # [B, T, H]
         pos = torch.arange(encoder_features.shape[1], device=encoder_features.device)
         cos, sin = self.rotary(pos)
         bias = self._padding_bias(attention_mask, x.dtype)  # bidirectional
@@ -375,6 +398,7 @@ class Seq2SeqAudioModel(PreTrainedModel):
         self,
         encoder_features=None,
         attention_mask=None,
+        encoder_codec=None,
         decoder_input_ids=None,
         decoder_attention_mask=None,
         encoder_outputs=None,
@@ -382,14 +406,17 @@ class Seq2SeqAudioModel(PreTrainedModel):
         **kwargs,
     ) -> Seq2SeqLMOutput:
         if encoder_outputs is None:
-            encoder_outputs = self.encode(encoder_features, attention_mask)
+            encoder_outputs = self.encode(encoder_features, attention_mask, encoder_codec)
 
-        x = self.decoder_embed(decoder_input_ids) * self.embed_scale
+        # decoder_input_ids: [B, L, Q] frame-major codes (frame 0 = BOS).
+        x = self._embed_frames(decoder_input_ids)
         pos = torch.arange(decoder_input_ids.shape[1], device=decoder_input_ids.device)
         cos, sin = self.rotary(pos)
 
         if decoder_attention_mask is None:
-            decoder_attention_mask = torch.ones_like(decoder_input_ids)
+            decoder_attention_mask = torch.ones(
+                decoder_input_ids.shape[:2], dtype=torch.long, device=decoder_input_ids.device
+            )
         self_mask = self._causal_bias(decoder_attention_mask, x.dtype)
         cross_mask = self._padding_bias(attention_mask, x.dtype)
 
@@ -403,58 +430,88 @@ class Seq2SeqAudioModel(PreTrainedModel):
                 x, _, _ = layer(x, self_mask, cross_mask, encoder_outputs, cos, sin)
 
         x = self.decoder_norm(x)
-        logits = self.lm_head(x)
+        # Single projection -> per-codebook logits: [B, L, Q, stream_size].
+        logits = self.lm_head(x).view(*x.shape[:-1], self.num_codebooks, -1)
         if self.config.final_logit_softcapping is not None:
             cap = self.config.final_logit_softcapping
             logits = cap * torch.tanh(logits / cap)
 
         loss = None
         if labels is not None:
+            # labels: [B, L, Q]; each codebook is an independent classification.
             loss = F.cross_entropy(
-                logits.view(-1, logits.size(-1)).float(),
-                labels.view(-1),
+                logits.reshape(-1, logits.size(-1)).float(),
+                labels.reshape(-1),
                 ignore_index=-100,
             )
 
         return Seq2SeqLMOutput(loss=loss, logits=logits)
 
-    # ---- generation (KV-cached greedy / top-k / top-p) --------------------
+    # ---- generation (KV-cached, parallel per-frame) -----------------------
     @torch.no_grad()
     def generate(
         self,
         encoder_features,
         attention_mask=None,
+        encoder_codec=None,
+        target_lengths=None,
         max_new_tokens: int = 2048,
         do_sample: bool = False,
         temperature: float = 1.0,
         top_k: int = 0,
         top_p: float = 1.0,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Autoregress over frames, predicting all Q codebooks in parallel.
+
+        Speech enhancement is time-aligned: the clean output has the same
+        duration (hence the same number of codec frames) as the noisy input.
+        When ``target_lengths`` (a ``[B]`` int tensor of per-sequence frame
+        counts, e.g. the noisy audio's own NanoCodec length) is supplied, the
+        decoder is run for exactly that many frames per sequence instead of
+        relying on a learned EOS -- this stops the AR decoder from drifting to a
+        different length and desyncing from the input. Without it, generation
+        falls back to stopping on the EOS token (codebook 0 == ``codebook_size``).
+
+        Returns ``(frames, lengths)`` where ``frames`` is ``[B, T, Q]`` of real
+        codes (positions past each sequence's length are zero-filled) and
+        ``lengths`` is ``[B]`` giving the number of valid frames per sequence.
+        """
         self.eval()
         device = encoder_features.device
         b = encoder_features.shape[0]
+        q = self.num_codebooks
+        s = self.codebook_size          # EOS class index == codebook_size
         if attention_mask is None:
             attention_mask = torch.ones(
                 encoder_features.shape[:2], dtype=torch.long, device=device
             )
 
-        encoder_outputs = self.encode(encoder_features, attention_mask)
+        # Length conditioning: run a fixed per-sequence frame budget derived from
+        # the (encoder-aligned) input rather than trusting EOS to fire on time.
+        budget = None
+        if target_lengths is not None:
+            budget = torch.as_tensor(target_lengths, dtype=torch.long, device=device)
+            budget = budget.clamp(min=1, max=max_new_tokens)
+            steps = int(budget.max().item())
+        else:
+            steps = max_new_tokens
+
+        encoder_outputs = self.encode(encoder_features, attention_mask, encoder_codec)
         cross_mask = self._padding_bias(attention_mask, encoder_outputs.dtype)
 
-        generated = torch.full(
-            (b, 1), self.config.decoder_start_token_id, dtype=torch.long, device=device
-        )
+        # Start every sequence with the BOS frame (index ``codebook_size``).
+        cur_frame = torch.full((b, q), s, dtype=torch.long, device=device)
         past_self = [None] * len(self.decoder_layers)
         past_cross = [None] * len(self.decoder_layers)
         finished = torch.zeros(b, dtype=torch.bool, device=device)
+        eos_step = torch.full((b,), -1, dtype=torch.long, device=device)
 
-        for step in range(max_new_tokens):
-            cur = generated[:, -1:]  # feed only the last token thanks to caching
-            x = self.decoder_embed(cur) * self.embed_scale
+        frames = []
+        for step in range(steps):
+            x = self._embed_frames(cur_frame)[:, None, :]   # [B, 1, hidden]
             pos = torch.arange(step, step + 1, device=device)
             cos, sin = self.rotary(pos)
-            # Single-query step: causal mask is trivial; only cross padding matters.
-            self_mask = None
+            self_mask = None  # single-query step: causal mask is trivial
 
             for i, layer in enumerate(self.decoder_layers):
                 x, ps, pc = layer(
@@ -463,21 +520,42 @@ class Seq2SeqAudioModel(PreTrainedModel):
                 )
                 past_self[i], past_cross[i] = ps, pc
 
-            x = self.decoder_norm(x)
-            logits = self.lm_head(x[:, -1, :])
+            x = self.decoder_norm(x)[:, -1, :]              # [B, hidden]
+            logits = self.lm_head(x).view(b, q, -1)         # [B, Q, s+1]
             if self.config.final_logit_softcapping is not None:
                 cap = self.config.final_logit_softcapping
                 logits = cap * torch.tanh(logits / cap)
+            logits = [logits[:, j, :] for j in range(q)]    # per-codebook [B, s+1]
 
-            next_token = self._sample(logits, do_sample, temperature, top_k, top_p)
-            next_token = torch.where(finished, torch.full_like(next_token, self.config.pad_token_id), next_token)
-            generated = torch.cat([generated, next_token[:, None]], dim=1)
+            # Continuing frames use real codes only: restrict every codebook to
+            # [0, s) so nothing invalid (an EOS index) is ever fed back.
+            next_codes = torch.stack(
+                [self._sample(lg[:, :s], do_sample, temperature, top_k, top_p) for lg in logits],
+                dim=1,
+            )                                               # [B, Q]
 
-            finished = finished | (next_token == self.config.eos_token_id)
-            if finished.all():
+            if budget is None:
+                # EOS-driven stopping: codebook 0 carries the EOS signal (over
+                # the full [0, s] range).
+                top0 = self._sample(logits[0], do_sample, temperature, top_k, top_p)
+                newly = (~finished) & (top0 == s)
+                eos_step[newly] = step
+                finished = finished | (top0 == s)
+
+            frames.append(next_codes)
+            cur_frame = next_codes
+            if budget is None and bool(finished.all()):
                 break
 
-        return generated
+        frames = torch.stack(frames, dim=1)                 # [B, T, Q]
+        t = frames.shape[1]
+        if budget is not None:
+            lengths = budget.clamp(max=t)
+        else:
+            lengths = torch.where(eos_step >= 0, eos_step, torch.full_like(eos_step, t))
+        valid = torch.arange(t, device=device)[None, :] < lengths[:, None]  # [B, T]
+        frames = frames * valid[..., None]
+        return frames, lengths
 
     @staticmethod
     def _sample(logits, do_sample, temperature, top_k, top_p):

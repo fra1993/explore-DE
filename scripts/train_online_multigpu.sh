@@ -6,6 +6,11 @@
 # so the bare "cuda" device resolves to the rank's local GPU). Because CUDA
 # extraction cannot fork, dataloader_num_workers is forced to 0 per rank.
 #
+# The encoder consumes TWO aligned streams of the noisy input -- WavLM features
+# and the noisy audio's NanoCodec tokens -- both produced on the fly by the same
+# extractors (no extra flags, no extra models). The decoder predicts all
+# codebooks of each frame in parallel.
+#
 # GPU memory per rank must hold: the seq2seq model + WavLM-large + NanoCodec +
 # activations. If you OOM, lower --per_device_train_batch_size or add
 # --gradient_checkpointing.
@@ -31,16 +36,17 @@ MASTER_PORT=${MASTER_PORT:-29500}
 
 # --- training knobs ------------------------------------------------------- #
 FEATURE_DIM=${FEATURE_DIM:-1024}    # WavLM-large hidden size
-# Transformer size preset. Swap for configs/model_base.json (240M) or
-# configs/model_large.json (546M); lower BATCH / raise ACCUM if you OOM.
-MODEL_CONFIG=${MODEL_CONFIG:-configs/model_small.json}
-# NanoCodec variant preset. Swap for configs/codec_1p89kbps.json (8 codebooks,
-# 21.5 fps) -- when you do, also raise MAX_TARGET_LEN (see below).
-CODEC_CONFIG=${CODEC_CONFIG:-configs/codec_0p6kbps.json}
+# Transformer size preset. Default is base (~240M); swap for configs/model_small.json
+# (~75M) or configs/model_large.json (~546M). Lower BATCH / raise ACCUM if you OOM.
+MODEL_CONFIG=${MODEL_CONFIG:-configs/model_base.json}
+# NanoCodec variant preset. Default is 1.89kbps (8 codebooks x 2048 @ 21.5 fps);
+# swap for configs/codec_0p6kbps.json (4 codebooks x 4096 @ 12.5 fps).
+CODEC_CONFIG=${CODEC_CONFIG:-configs/codec_1p89kbps.json}
 BATCH=${BATCH:-16}                  # per-GPU batch size
 ACCUM=${ACCUM:-2}                   # gradient accumulation steps
-# Decoder target length (flattened codec tokens). 0.6kbps@8s -> ~400 (512 ok);
-# 1.89kbps@8s -> ~1376 (use 1536, and MAX_TARGET_POSITIONS >= 2048).
+# Decoder target length in FRAMES (each frame = num_codebooks parallel codes).
+# @8s: 0.6kbps@12.5fps -> ~100 frames; 1.89kbps@21.5fps -> ~172 frames. 512
+# leaves ample headroom for either codec.
 MAX_TARGET_LEN=${MAX_TARGET_LEN:-512}
 MAX_TARGET_POSITIONS=${MAX_TARGET_POSITIONS:-8192}
 OUTPUT_DIR=${OUTPUT_DIR:-runs/online_degrade_ddp}

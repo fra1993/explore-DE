@@ -33,15 +33,25 @@ def make_synthetic(root: str, n: int, source_spec: SourceSpec, target_spec: Targ
         for i in range(n):
             t_src = int(rng.integers(20, 60))
             t_tgt = int(rng.integers(10, 30))
+            t_noisy = int(rng.integers(10, 30))
             feats = rng.standard_normal((t_src, source_spec.feature_dim)).astype(np.float32)
             codes = rng.integers(
                 0, target_spec.codebook_size, size=(target_spec.num_codebooks, t_tgt)
             )
+            noisy_codes = rng.integers(
+                0, target_spec.codebook_size, size=(target_spec.num_codebooks, t_noisy)
+            )
             sp = os.path.join(root, f"src{i}.npy")
             tp = os.path.join(root, f"tgt{i}.npy")
+            ncp = os.path.join(root, f"ncodec{i}.npy")
             np.save(sp, feats)
             np.save(tp, codes)
-            mf.write(json.dumps({"wavlm_feats": sp, "codec_tokens": tp}) + "\n")
+            np.save(ncp, noisy_codes)
+            mf.write(json.dumps({
+                "wavlm_feats": sp,
+                "codec_tokens": tp,
+                "input_codec_tokens": ncp,
+            }) + "\n")
     return manifest
 
 
@@ -64,15 +74,19 @@ def main() -> None:
         print(f"params: {sum(p.numel() for p in model.parameters())/1e6:.2f}M")
 
         collator = DualStreamCollator(
-            target_pad_id=target_spec.pad_id,
-            target_bos_id=target_spec.bos_id,
+            num_codebooks=target_spec.num_codebooks,
+            codebook_size=target_spec.codebook_size,
+            bos_id=target_spec.bos_id,
+            eos_id=target_spec.eos_id,
         )
 
         # ---- forward + loss ----
         batch = collator([ds[i] for i in range(4)])
         out = model(**batch)
         assert out.loss is not None and torch.isfinite(out.loss), "bad loss"
+        # logits: [B, L, Q, codebook_size + 1]
         assert out.logits.shape[-1] == target_spec.vocab_size
+        assert out.logits.shape[-2] == target_spec.num_codebooks
         print(f"forward OK  loss={out.loss.item():.3f}  logits={tuple(out.logits.shape)}")
 
         # ---- a few Trainer steps (with length-grouped batching) ----
@@ -103,16 +117,34 @@ def main() -> None:
         assert "eval_loss" in eval_metrics, eval_metrics
         print(f"evaluate OK  eval_loss={eval_metrics['eval_loss']:.3f}")
 
-        # ---- generation (KV cache path) ----
-        gen = model.generate(
+        # ---- generation (KV cache path, parallel per-frame) ----
+        frames, lengths = model.generate(
             batch["encoder_features"].to(model.device),
             attention_mask=batch["attention_mask"].to(model.device),
+            encoder_codec=batch["encoder_codec"].to(model.device),
             max_new_tokens=32,
             do_sample=True,
             top_p=0.9,
         )
-        assert gen.shape[0] == 4 and gen.shape[1] > 1
-        print(f"generate OK  shape={tuple(gen.shape)}")
+        assert frames.shape[0] == 4 and frames.shape[-1] == target_spec.num_codebooks
+        assert lengths.shape[0] == 4
+        print(f"generate OK  frames={tuple(frames.shape)}  lengths={lengths.tolist()}")
+
+        # ---- length-conditioned generation (bounded to the input length) ----
+        want = torch.tensor([7, 12, 3, 20], device=model.device)
+        frames_lc, lengths_lc = model.generate(
+            batch["encoder_features"].to(model.device),
+            attention_mask=batch["attention_mask"].to(model.device),
+            encoder_codec=batch["encoder_codec"].to(model.device),
+            target_lengths=want,
+            max_new_tokens=64,
+        )
+        assert torch.equal(lengths_lc, want), (lengths_lc, want)
+        assert frames_lc.shape[1] == int(want.max())
+        # everything past each sequence's requested length must be zero-filled
+        for i, n in enumerate(want.tolist()):
+            assert bool((frames_lc[i, n:] == 0).all())
+        print(f"length-conditioned generate OK  lengths={lengths_lc.tolist()}")
 
         # ---- save / load round-trip ----
         save_dir = os.path.join(root, "saved")

@@ -171,7 +171,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--max_source_len", type=int, default=512,
                    help="encoder truncation length (units)")
     p.add_argument("--max_target_len", type=int, default=512,
-                   help="decoder truncation length (flattened codec tokens)")
+                   help="decoder truncation length (codec frames; each frame = "
+                        "num_codebooks parallel codes)")
     # token spaces
     p.add_argument("--wavlm_feature_dim", type=int, default=1024,
                    help="WavLM hidden size fed to the encoder (wavlm-large=1024)")
@@ -330,8 +331,10 @@ def main() -> None:
         num_workers = args.dataloader_num_workers
 
     collator = DualStreamCollator(
-        target_pad_id=target_spec.pad_id,
-        target_bos_id=target_spec.bos_id,
+        num_codebooks=target_spec.num_codebooks,
+        codebook_size=target_spec.codebook_size,
+        bos_id=target_spec.bos_id,
+        eos_id=target_spec.eos_id,
     )
 
     # bf16 only on GPUs with NATIVE support (Ampere+, i.e. compute capability

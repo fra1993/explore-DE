@@ -29,23 +29,50 @@ import torch
 from config import Seq2SeqAudioConfig, TargetSpec
 from features import NanoCodecExtractor, WavLMFeatureExtractor, load_audio
 from model import Seq2SeqAudioModel
-from vocab import unflatten_codec
+from vocab import codes_to_frames, resample_frames_to_length
 
 
-def _generate_codes(model, feats: np.ndarray, target_spec: TargetSpec, args) -> np.ndarray:
-    """WavLM features ``[T, D]`` -> predicted NanoCodec tokens ``[Q, T]``."""
+def _align_noisy_codec(codec, wav, wav_sr, target_len, target_spec):
+    """NanoCodec-encode the noisy ``wav`` and nearest-neighbour upsample it to
+    ``target_len`` WavLM frames.
+
+    Returns ``(enc_codec, n_codec_frames)`` where ``enc_codec`` is a frame-major
+    ``[target_len, Q]`` array (the encoder's codec stream, aligned channel-wise
+    with the WavLM stream) and ``n_codec_frames`` is the codec's *native* frame
+    count -- i.e. the number of clean frames the (time-aligned) output should
+    have, used to bound generation.
+    """
+    noisy_codes = codec.from_waveform(wav, wav_sr)          # [Q, T_c]
+    frames = codes_to_frames(noisy_codes, target_spec)      # [T_c, Q]
+    enc_codec = resample_frames_to_length(frames, target_len)  # [target_len, Q]
+    return enc_codec, frames.shape[0]
+
+
+def _generate_codes(model, feats: np.ndarray, enc_codec: np.ndarray,
+                    target_len: int, target_spec: TargetSpec, args) -> np.ndarray:
+    """WavLM features ``[T, D]`` + aligned noisy codec ``[T, Q]`` -> predicted
+    NanoCodec tokens ``[Q, T]``.
+
+    ``target_len`` bounds the AR decoder to the input's (codec-domain) length so
+    the enhanced output stays time-aligned with the noisy input.
+    """
     encoder_features = torch.from_numpy(feats)[None].to(args.device)
+    encoder_codec = torch.from_numpy(enc_codec.astype(np.int64))[None].to(args.device)
     attn = torch.ones(encoder_features.shape[:2], dtype=torch.long, device=args.device)
-    generated = model.generate(
+    frames, lengths = model.generate(
         encoder_features,
         attention_mask=attn,
+        encoder_codec=encoder_codec,
+        target_lengths=torch.tensor([target_len], device=args.device),
         max_new_tokens=args.max_new_tokens,
         do_sample=args.sample,
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,
-    )[0].cpu().numpy()
-    return unflatten_codec(generated, target_spec)  # [Q, T]
+    )
+    n = int(lengths[0].item())
+    codes = frames[0, :n].transpose(0, 1).cpu().numpy()  # [Q, T]
+    return codes
 
 
 def _iter_chunks(n: int, chunk: int, hop: int):
@@ -82,6 +109,9 @@ def main() -> None:
     # source: either raw corrupted audio (preferred) or pre-extracted WavLM features
     p.add_argument("--audio", help="corrupted input wav/flac to enhance")
     p.add_argument("--wavlm", help=".npy of WavLM features [T, D] (skip WavLM extraction)")
+    p.add_argument("--input_codec", default=None,
+                   help=".npy of noisy NanoCodec tokens [Q, T] for the encoder "
+                        "(required with --wavlm; auto-computed from --audio)")
     p.add_argument("--out", required=True, help="output path for the enhanced wav")
     p.add_argument("--save_codes", default=None,
                    help="optional .npy to also dump predicted [Q, T] codec tokens")
@@ -113,6 +143,8 @@ def main() -> None:
 
     if (args.audio is None) == (args.wavlm is None):
         p.error("provide exactly one of --audio (raw wav) or --wavlm (features .npy)")
+    if args.wavlm is not None and args.input_codec is None:
+        p.error("--wavlm requires --input_codec (noisy NanoCodec tokens [Q, T])")
 
     # Resolve which NanoCodec to decode with: --codec_config preset, then CLI
     # overrides, then the 0.6kbps defaults.
@@ -158,7 +190,9 @@ def main() -> None:
             wav_segments, codes_segments = [], []
             for i, (s, e) in enumerate(_iter_chunks(len(wav), chunk_samples, hop)):
                 feats = wavlm.from_waveform(wav[s:e], sr)
-                codes_i = _generate_codes(model, feats, target_spec, args)
+                enc_codec, tgt_len = _align_noisy_codec(
+                    codec, wav[s:e], sr, feats.shape[0], target_spec)
+                codes_i = _generate_codes(model, feats, enc_codec, tgt_len, target_spec, args)
                 codes_segments.append(codes_i)
                 wav_segments.append(codec.to_waveform(codes_i))
                 print(f"[chunk {i + 1}] {s / sr:.1f}-{e / sr:.1f}s -> {codes_i.shape[1]} frames")
@@ -167,12 +201,16 @@ def main() -> None:
             codes = np.concatenate(codes_segments, axis=1)  # for optional --save_codes
         else:
             feats = wavlm.from_waveform(wav, sr)
-            codes = _generate_codes(model, feats, target_spec, args)
+            enc_codec, tgt_len = _align_noisy_codec(codec, wav, sr, feats.shape[0], target_spec)
+            codes = _generate_codes(model, feats, enc_codec, tgt_len, target_spec, args)
             print("Generated codes of shape: ", codes.shape, " dtype=", codes.dtype)
             enhanced = codec.to_waveform(codes)
     else:
         feats = np.load(args.wavlm).astype(np.float32)
-        codes = _generate_codes(model, feats, target_spec, args)
+        noisy_codes = np.load(args.input_codec)
+        frames = codes_to_frames(noisy_codes, target_spec)
+        enc_codec = resample_frames_to_length(frames, feats.shape[0])
+        codes = _generate_codes(model, feats, enc_codec, frames.shape[0], target_spec, args)
         enhanced = codec.to_waveform(codes)
 
     if args.save_codes is not None:

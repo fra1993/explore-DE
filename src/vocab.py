@@ -1,10 +1,14 @@
-"""Token-space helpers: flatten / unflatten NanoCodec codebooks and add specials.
+"""Token-space helpers for *parallel* (per-timestep) NanoCodec decoding.
 
-The decoder models a *single* flat stream.  A NanoCodec frame is ``Q`` integers
-(one per codebook).  We map codebook ``q``'s code ``c`` to the global id
-``c + q * codebook_size`` so every codebook occupies a disjoint id range and the
-model can distinguish them.  Special tokens (PAD/BOS/EOS) live above all
-codebook ranges.
+A NanoCodec frame is ``Q`` integers (one per codebook), each in ``[0, S)`` with
+``S = codebook_size``.  Because the codebooks within a frame are conditionally
+independent, the decoder models one frame per step and predicts all ``Q`` codes
+in parallel.  There is therefore no flattening: codes just move between the
+codebook-major ``[Q, T]`` layout used by the codec and the frame-major
+``[T, Q]`` layout consumed by the decoder.
+
+BOS/EOS are handled per stream by the model and collator (see ``TargetSpec``),
+not by rewriting the code ids here.
 """
 
 from __future__ import annotations
@@ -14,48 +18,50 @@ import numpy as np
 from config import TargetSpec
 
 
-# --------------------------------------------------------------------------- #
-#  Target (NanoCodec) <-> flat stream
-# --------------------------------------------------------------------------- #
-def flatten_codec(codes: np.ndarray, spec: TargetSpec) -> np.ndarray:
-    """``codes``: int array of shape ``[Q, T]`` (codebook-major) or ``[T]``.
+def codes_to_frames(codes: np.ndarray, spec: TargetSpec) -> np.ndarray:
+    """``codes``: int array ``[Q, T]`` (codebook-major) or ``[T]`` (single book).
 
-    Returns a 1-D int64 array of length ``Q * T`` interleaved by frame:
-    ``[f0_q0, f0_q1, ..., f0_q{Q-1}, f1_q0, ...]``.
+    Returns a frame-major int64 array ``[T, Q]``.
     """
     codes = np.asarray(codes)
     if codes.ndim == 1:
         codes = codes[None, :]  # single codebook -> [1, T]
-    q, t = codes.shape
+    q, _ = codes.shape
     if q != spec.num_codebooks:
         raise ValueError(
             f"expected {spec.num_codebooks} codebooks, got array with shape {codes.shape}"
         )
-    offsets = (np.arange(q, dtype=np.int64) * spec.codebook_size)[:, None]  # [Q, 1]
-    shifted = codes.astype(np.int64) + offsets                             # [Q, T]
-    flat = shifted.T.reshape(-1)                                           # frame-major
-    return flat
+    return np.ascontiguousarray(codes.T.astype(np.int64))  # [T, Q]
 
 
-def unflatten_codec(flat: np.ndarray, spec: TargetSpec) -> np.ndarray:
-    """Inverse of :func:`flatten_codec`.
+def frames_to_codes(frames: np.ndarray, spec: TargetSpec) -> np.ndarray:
+    """Inverse of :func:`codes_to_frames`.
 
-    Drops any trailing tokens that do not complete a full frame (e.g. an EOS or
-    truncation) and strips special ids.  Returns ``[Q, T]``.
+    ``frames``: int array ``[T, Q]``.  Returns codebook-major ``[Q, T]`` with any
+    frames containing a special id (``>= codebook_size``) dropped.
     """
-    flat = np.asarray(flat, dtype=np.int64)
-    # Keep only real code tokens (below the special-id region).
-    flat = flat[flat < spec.num_codes]
-    q = spec.num_codebooks
-    usable = (len(flat) // q) * q
-    flat = flat[:usable].reshape(-1, q).T          # [Q, T]
-    offsets = (np.arange(q, dtype=np.int64) * spec.codebook_size)[:, None]
-    return flat - offsets
+    frames = np.asarray(frames, dtype=np.int64)
+    if frames.ndim == 1:
+        frames = frames[:, None]
+    keep = (frames < spec.codebook_size).all(axis=1)
+    frames = frames[keep]
+    return np.ascontiguousarray(frames.T)  # [Q, T]
 
 
-def add_target_specials(flat: np.ndarray, spec: TargetSpec) -> np.ndarray:
-    """Prepend BOS and append EOS to a flattened target stream."""
-    flat = np.asarray(flat, dtype=np.int64)
-    return np.concatenate(
-        [[spec.bos_id], flat, [spec.eos_id]]
-    ).astype(np.int64)
+def resample_frames_to_length(frames: np.ndarray, target_len: int) -> np.ndarray:
+    """Nearest-neighbour resample a frame-major ``[T, Q]`` code array along time
+    to ``target_len`` frames.
+
+    Used to match the (lower) NanoCodec frame rate to the (higher) WavLM rate so
+    the two encoder streams can be concatenated channel-wise. Nearest-neighbour
+    keeps the codes discrete/valid (no fractional codebook indices).
+    """
+    frames = np.asarray(frames)
+    tc = frames.shape[0]
+    if target_len <= 0:
+        return frames[:0]
+    if tc == target_len:
+        return frames
+    idx = np.floor(np.arange(target_len) * (tc / target_len)).astype(np.int64)
+    idx = np.clip(idx, 0, max(tc - 1, 0))
+    return frames[idx]

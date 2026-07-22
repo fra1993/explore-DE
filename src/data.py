@@ -22,7 +22,7 @@ import torch
 from torch.utils.data import Dataset
 
 from config import DataConfig, SourceSpec, TargetSpec
-from vocab import add_target_specials, flatten_codec
+from vocab import codes_to_frames, resample_frames_to_length
 
 
 def _build_extractors(wavlm_model, wavlm_layer, nano_codec_model, device):
@@ -37,16 +37,35 @@ def _build_extractors(wavlm_model, wavlm_layer, nano_codec_model, device):
     return src, tgt
 
 
-def _tokens_to_example(src_feats, tgt_codes, source_spec, target_spec, cfg) -> dict:
-    """Turn raw (features, codec-codes) into the ``{encoder_features, labels}``
-    training dict: truncate source, flatten codec codebooks, add BOS/EOS."""
-    src = np.asarray(src_feats, dtype=np.float32)[: cfg.max_source_len]
-    flat = flatten_codec(tgt_codes, target_spec)
-    flat = flat[: cfg.max_target_len - 2]
-    target_ids = add_target_specials(flat, target_spec)
+def _tokens_to_example(src_feats, tgt_codes, noisy_codes, source_spec, target_spec, cfg) -> dict:
+    """Turn raw (features, target codec-codes, noisy codec-codes) into the
+    ``{encoder_features, encoder_codec, target_codes}`` training dict.
+
+    * ``src_feats``   -> continuous WavLM features ``[T_src, D]`` (encoder input).
+    * ``noisy_codes`` -> NanoCodec of the *same noisy* audio ``[Q, T_c]``; it is
+      nearest-neighbour upsampled to the (higher) WavLM frame rate so it aligns
+      channel-wise with the WavLM stream, then fed to the encoder alongside it.
+    * ``tgt_codes``   -> NanoCodec of the *clean* audio ``[Q, T_tgt]`` (decoder
+      target), turned into a frame-major ``[T, Q]`` array. BOS/EOS are added
+      later by the collator.
+
+    One decoder position is reserved for the trailing EOS frame, so the target
+    codec frames are capped at ``max_target_len - 1``.
+    """
+    src_full = np.asarray(src_feats, dtype=np.float32)
+    # Align the noisy codec to the (full) WavLM length, THEN truncate both
+    # together so the two encoder streams stay frame-aligned after capping.
+    enc_codec = codes_to_frames(noisy_codes, target_spec)               # [T_c, Q]
+    enc_codec = resample_frames_to_length(enc_codec, src_full.shape[0])  # [T_src, Q]
+    src = src_full[: cfg.max_source_len]
+    enc_codec = enc_codec[: cfg.max_source_len]
+
+    frames = codes_to_frames(tgt_codes, target_spec)      # [T, Q]
+    frames = frames[: cfg.max_target_len - 1]
     return {
         "encoder_features": torch.from_numpy(src),
-        "labels": torch.from_numpy(target_ids.astype(np.int64)),
+        "encoder_codec": torch.from_numpy(enc_codec.astype(np.int64)),  # [T_src, Q]
+        "target_codes": torch.from_numpy(frames.astype(np.int64)),  # [T, Q]
     }
 
 
@@ -102,8 +121,9 @@ class TokenPairDataset(Dataset):
         item = self.items[idx]
         src = np.load(self._resolve(item[self.cfg.source_key]))
         tgt = np.load(self._resolve(item[self.cfg.target_key]))
+        noisy_codec = np.load(self._resolve(item[self.cfg.input_codec_key]))
         return _tokens_to_example(
-            src, tgt, self.source_spec, self.target_spec, self.cfg
+            src, tgt, noisy_codec, self.source_spec, self.target_spec, self.cfg
         )
 
 
@@ -178,13 +198,14 @@ class AudioPairDataset(Dataset):
 
     def _cache_paths(self, noisy: str, target: str):
         if not self.cache_dir:
-            return None, None
+            return None, None, None
         import hashlib
 
         key = hashlib.md5(f"{noisy}||{target}".encode()).hexdigest()
         return (
             os.path.join(self.cache_dir, f"{key}.src.npy"),
             os.path.join(self.cache_dir, f"{key}.tgt.npy"),
+            os.path.join(self.cache_dir, f"{key}.ncodec.npy"),
         )
 
     def compute_source_lengths(self, cache: bool = True) -> list[int]:
@@ -219,20 +240,28 @@ class AudioPairDataset(Dataset):
         noisy = self._resolve(item[self.noisy_key])
         target = self._resolve(item[self.target_key])
 
-        src_cache, tgt_cache = self._cache_paths(noisy, target)
-        if src_cache and os.path.exists(src_cache) and os.path.exists(tgt_cache):
+        src_cache, tgt_cache, ncodec_cache = self._cache_paths(noisy, target)
+        if (
+            src_cache
+            and os.path.exists(src_cache)
+            and os.path.exists(tgt_cache)
+            and os.path.exists(ncodec_cache)
+        ):
             src = np.load(src_cache)
             tgt = np.load(tgt_cache)
+            noisy_codec = np.load(ncodec_cache)
         else:
             src_extractor, tgt_extractor = self._extractors()
             src = src_extractor(noisy)     # [T_src, D]
             tgt = tgt_extractor(target)    # [Q, T_tgt]
+            noisy_codec = tgt_extractor(noisy)  # [Q, T_c] NanoCodec of noisy
             if src_cache:
                 np.save(src_cache, src.astype(np.float32))
                 np.save(tgt_cache, tgt.astype(np.int64))
+                np.save(ncodec_cache, noisy_codec.astype(np.int64))
 
         return _tokens_to_example(
-            src, tgt, self.source_spec, self.target_spec, self.cfg
+            src, tgt, noisy_codec, self.source_spec, self.target_spec, self.cfg
         )
 
 
@@ -376,8 +405,13 @@ class DegradedPairDataset(Dataset):
         noisy_wavlm = resample_audio(noisy, self.process_sr, self.wavlm_sr)
         src_feats = src_extractor.from_waveform(noisy_wavlm, self.wavlm_sr)  # [T, D]
 
+        # Noisy NanoCodec stream for the encoder: encode the same corrupted
+        # audio at the codec rate.
+        noisy_codec_wav = resample_audio(noisy, self.process_sr, self.codec_sr)
+        noisy_codes = tgt_extractor.from_waveform(noisy_codec_wav, self.codec_sr)  # [Q, T_c]
+
         return _tokens_to_example(
-            src_feats, tgt_codes, self.source_spec, self.target_spec, self.cfg
+            src_feats, tgt_codes, noisy_codes, self.source_spec, self.target_spec, self.cfg
         )
 
 
@@ -399,52 +433,69 @@ def _read_path_list(list_path: str, key: str | None = None) -> list[str]:
 @dataclass
 class DualStreamCollator:
     """Pads both streams, builds the encoder attention mask, and derives the
-    decoder inputs by right-shifting the target (teacher forcing).
+    decoder inputs/labels for *parallel* per-frame decoding.
 
-    The encoder stream is a continuous WavLM feature tensor ``[T, D]``; it is
-    zero-padded to the batch max and accompanied by a padding mask.
+    The encoder stream is a continuous WavLM feature tensor ``[T, D]`` plus an
+    aligned noisy NanoCodec code tensor ``[T, Q]``; both are zero-padded to the
+    batch max and share a single padding mask.
 
-    ``labels`` are the target stream *without* BOS (predict token t+1);
-    ``decoder_input_ids`` are the same stream *with* BOS prepended, so that
-    ``decoder_input_ids[t]`` predicts ``labels[t]``.  Padding positions in the
-    labels are set to ``-100`` to be ignored by the loss.
+    Each target is a frame-major code array ``[T, Q]``.  With teacher forcing the
+    decoder reads one frame per step, so for an example of ``T`` frames::
+
+        decoder_input_ids = [BOS, f0, f1, ..., f_{T-1}]   (length T+1)
+        labels            = [f0, f1, ..., f_{T-1}, EOS]   (length T+1)
+
+    where BOS/EOS are the per-codebook special index (``codebook_size``) applied
+    to every codebook.  ``decoder_input_ids`` and ``labels`` therefore have shape
+    ``[B, L, Q]``; padded label positions are ``-100`` (ignored by the loss).
     """
 
-    target_pad_id: int
-    target_bos_id: int
+    num_codebooks: int
+    codebook_size: int
+    bos_id: int
+    eos_id: int
 
     def __call__(self, features: list[dict]) -> dict:
         feat_dim = features[0]["encoder_features"].shape[-1]
         src_lens = [f["encoder_features"].shape[0] for f in features]
-        # Target sequence stored as [BOS, ...codes..., EOS]. Teacher forcing:
-        #   decoder_input_ids = [BOS, ...codes...]           (drop EOS)
-        #   labels            = [...codes..., EOS]            (drop BOS)
-        tgt_seqs = [f["labels"] for f in features]
-        dec_in = [s[:-1] for s in tgt_seqs]
-        lab = [s[1:] for s in tgt_seqs]
+        code_frames = [f["target_codes"] for f in features]  # each [Ti, Q]
+        tgt_lens = [c.shape[0] for c in code_frames]
+        q = self.num_codebooks
 
         max_src = max(src_lens)
-        max_tgt = max(s.numel() for s in dec_in)
+        max_len = max(t + 1 for t in tgt_lens)  # +1 for BOS/EOS
         b = len(features)
 
         encoder_features = torch.zeros((b, max_src, feat_dim), dtype=torch.float32)
+        encoder_codec = torch.zeros((b, max_src, q), dtype=torch.long)
         attention_mask = torch.zeros((b, max_src), dtype=torch.long)
-        decoder_input_ids = torch.full((b, max_tgt), self.target_pad_id, dtype=torch.long)
-        decoder_attention_mask = torch.zeros((b, max_tgt), dtype=torch.long)
-        labels = torch.full((b, max_tgt), -100, dtype=torch.long)
+        # Pad decoder inputs with a real code (0); those positions are masked.
+        decoder_input_ids = torch.zeros((b, max_len, q), dtype=torch.long)
+        decoder_attention_mask = torch.zeros((b, max_len), dtype=torch.long)
+        labels = torch.full((b, max_len, q), -100, dtype=torch.long)
 
         for i, f in enumerate(features):
             s = f["encoder_features"]
             encoder_features[i, : s.shape[0]] = s
             attention_mask[i, : s.shape[0]] = 1
+            ec = f["encoder_codec"]          # [T_src, Q], aligned to WavLM
+            encoder_codec[i, : ec.shape[0]] = ec
 
-            di = dec_in[i]
-            decoder_input_ids[i, : di.numel()] = di
-            decoder_attention_mask[i, : di.numel()] = 1
-            labels[i, : lab[i].numel()] = lab[i]
+            codes = code_frames[i]           # [Ti, Q]
+            ti = codes.shape[0]
+            # decoder input: [BOS, f0..f_{Ti-1}]
+            decoder_input_ids[i, 0, :] = self.bos_id
+            if ti > 0:
+                decoder_input_ids[i, 1 : ti + 1, :] = codes
+            decoder_attention_mask[i, : ti + 1] = 1
+            # labels: [f0..f_{Ti-1}, EOS]
+            if ti > 0:
+                labels[i, :ti, :] = codes
+            labels[i, ti, :] = self.eos_id
 
         return {
             "encoder_features": encoder_features,
+            "encoder_codec": encoder_codec,
             "attention_mask": attention_mask,
             "decoder_input_ids": decoder_input_ids,
             "decoder_attention_mask": decoder_attention_mask,

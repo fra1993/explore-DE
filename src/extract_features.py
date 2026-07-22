@@ -53,13 +53,20 @@ def main() -> None:
 
             feats = src_extractor(noisy_wav)          # [T_src, D]
             codes = tgt_extractor(target_wav)         # [Q, T_tgt]
+            noisy_codes = tgt_extractor(noisy_wav)    # [Q, T_c] NanoCodec of noisy
 
             src_path = os.path.join(args.out_dir, f"utt{i:07d}.wavlm.npy")
             tgt_path = os.path.join(args.out_dir, f"utt{i:07d}.codec.npy")
+            ncodec_path = os.path.join(args.out_dir, f"utt{i:07d}.input_codec.npy")
             np.save(src_path, feats.astype(np.float32))
             np.save(tgt_path, codes)
+            np.save(ncodec_path, noisy_codes)
 
-            mf.write(json.dumps({"wavlm_feats": src_path, "codec_tokens": tgt_path}) + "\n")
+            mf.write(json.dumps({
+                "wavlm_feats": src_path,
+                "codec_tokens": tgt_path,
+                "input_codec_tokens": ncodec_path,
+            }) + "\n")
             if i % 100 == 0:
                 print(f"processed {i} pairs")
 

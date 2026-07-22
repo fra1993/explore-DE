@@ -3,12 +3,14 @@
 * The **encoder** consumes *continuous* WavLM features extracted from noisy
   speech (a float tensor ``[T, feature_dim]``); a linear projection maps them to
   the model hidden size.
-* The **decoder** autoregressively predicts NanoCodec (NVIDIA) codec tokens.
+* The **decoder** predicts NanoCodec (NVIDIA) codec tokens autoregressively
+  over *frames*, with the codebooks of each frame predicted in parallel.
 
 NanoCodec is a residual codec: each acoustic frame is described by
 ``num_codebooks`` integers (one per codebook), each in ``[0, codebook_size)``.
-We serialise those into a single flat stream so a standard causal decoder can
-model them (see ``vocab.py`` for the exact flatten/unflatten scheme).
+The codebooks within a frame are conditionally independent, so the decoder
+models one frame per step and emits all ``Q`` codes in parallel through ``Q``
+output heads (see ``vocab.py`` for the frame <-> code helpers).
 """
 
 from __future__ import annotations
@@ -37,38 +39,45 @@ class SourceSpec:
 # --------------------------------------------------------------------------- #
 @dataclass
 class TargetSpec:
-    """Description of the flattened NanoCodec vocabulary (decoder output).
+    """Description of the NanoCodec vocabulary for *parallel* (per-timestep)
+    decoding.
 
-    A frame with codebooks ``(c0, c1, ..., c_{Q-1})`` becomes the sub-sequence
-    ``(c0 + 0*S, c1 + 1*S, ..., c_{Q-1} + (Q-1)*S)`` where ``S = codebook_size``
-    and ``Q = num_codebooks``.  This keeps every codebook in a disjoint id range
-    so the model can tell *which* codebook a token belongs to.
+    A NanoCodec frame is ``Q = num_codebooks`` codes, each in ``[0, S)`` with
+    ``S = codebook_size``.  The codebooks of a frame are conditionally
+    independent (see the NanoCodec paper), so the decoder is autoregressive only
+    over *frames*: at each step it predicts all ``Q`` codes in parallel via
+    ``Q`` separate output heads.
+
+    Each per-codebook stream reuses one extra index above the real codes:
+    * in the **decoder-input** embeddings, index ``S`` marks the BOS frame;
+    * in the **output** heads, index ``S`` marks EOS.
+
+    Input and output projections are separate, so the shared index is
+    unambiguous.
     """
 
     num_codebooks: int = 4      # NanoCodec RVQ depth (0.6kbps/12.5fps -> 4)
     codebook_size: int = 4096   # entries per codebook (12 bits)
 
     @property
-    def num_codes(self) -> int:
-        return self.num_codebooks * self.codebook_size
-
-    # Special ids appended after all codebook ranges.
-    @property
-    def pad_id(self) -> int:
-        return self.num_codes + 0
-
-    @property
     def bos_id(self) -> int:
-        return self.num_codes + 1
+        # decoder-input BOS marker (per codebook)
+        return self.codebook_size
 
     @property
     def eos_id(self) -> int:
-        return self.num_codes + 2
+        # output-head EOS class (per codebook)
+        return self.codebook_size
+
+    @property
+    def pad_id(self) -> int:
+        # decoder-input padding index (masked out; any real code works)
+        return 0
 
     @property
     def vocab_size(self) -> int:
-        # all codebook ranges + [PAD, BOS, EOS]
-        return self.num_codes + 3
+        # per-codebook logits: real codes + 1 shared special (BOS in / EOS out)
+        return self.codebook_size + 1
 
 
 # --------------------------------------------------------------------------- #
@@ -89,10 +98,10 @@ class Seq2SeqAudioConfig(PretrainedConfig):
         self,
         # ---- source features / target vocab ----
         source_feature_dim: int = 1024,       # WavLM-large hidden size (encoder input)
-        target_vocab_size: int = 16387,
-        decoder_start_token_id: int = 16385,  # target BOS
-        pad_token_id: int = 16384,            # target PAD
-        eos_token_id: int = 16386,            # target EOS
+        target_vocab_size: int = 4097,        # per-codebook logits: codebook_size + 1
+        decoder_start_token_id: int = 4096,   # per-codebook BOS marker (= codebook_size)
+        pad_token_id: int = 0,                # decoder-input pad (masked; any real code)
+        eos_token_id: int = 4096,             # per-codebook EOS class (= codebook_size)
         # ---- codec layout (needed to un-flatten at inference) ----
         num_codebooks: int = 4,
         codebook_size: int = 4096,
@@ -115,7 +124,7 @@ class Seq2SeqAudioConfig(PretrainedConfig):
         attn_logit_softcapping: float | None = None,
         final_logit_softcapping: float | None = None,
         query_pre_attn_scalar: float | None = None,
-        tie_word_embeddings: bool = True,
+        tie_word_embeddings: bool = False,
         initializer_range: float = 0.02,
         **kwargs,
     ):
@@ -186,6 +195,8 @@ class DataConfig:
     # Keys inside each manifest line that point at the source/target arrays.
     source_key: str = "wavlm_feats"
     target_key: str = "codec_tokens"
+    # Noisy-input NanoCodec tokens fed (alongside WavLM) to the encoder.
+    input_codec_key: str = "input_codec_tokens"
     # 8 s @ WavLM 50 Hz -> ~400 frames; leave headroom -> 512.
     max_source_len: int = 512   # WavLM feature frames per example (post-truncation)
     # 8 s @ NanoCodec 12.5 fps * 4 codebooks -> ~400 tokens (+BOS/EOS) -> 512.

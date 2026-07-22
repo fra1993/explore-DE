@@ -1,5 +1,5 @@
 {
-  "_comment": "Higher-rate NanoCodec: 1.89 kbps, 21.5 fps, 8 codebooks x 2048. For an 8s clip -> 8 * ~172 = ~1376 flat tokens, so set --max_target_len 1536 (and --max_target_positions >= 2048).",
+  "_comment": "Higher-rate NanoCodec: 1.89 kbps, 21.5 fps, 8 codebooks x 2048. The decoder predicts all 8 codebooks per frame in parallel, so --max_target_len counts FRAMES: an 8s clip -> ~172 frames (512 is ample).",
   "nano_codec_model": "nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps",
   "num_codebooks": 8,
   "codebook_size": 2048,
